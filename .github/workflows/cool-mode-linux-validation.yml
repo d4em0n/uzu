@@ -1,0 +1,24 @@
+name: Cool mode portable validation
+on:
+  push:
+    branches: [cool-mode-backup]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Test pacing arithmetic
+        run: |
+          set -euo pipefail
+          printf '#[path = "%s"]\nmod pacing;\n' "$GITHUB_WORKSPACE/crates/uzu-engine/src/engine/language_model/stream/pacing.rs" > "$RUNNER_TEMP/pacing-test-main.rs"
+          rustc +nightly --edition=2024 --test "$RUNNER_TEMP/pacing-test-main.rs" -o "$RUNNER_TEMP/pacing-tests"
+          "$RUNNER_TEMP/pacing-tests"
+      - name: Check CLI and engine through CPU backend
+        run: cargo +nightly check --locked -p cli --no-default-features --features cpu
