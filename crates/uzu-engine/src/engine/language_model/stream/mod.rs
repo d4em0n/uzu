@@ -17,6 +17,7 @@ pub use crate::{
     encodable_block::sampling::SamplingMethod, engine::language_model::stream::stream::LanguageModelStream,
 };
 
+pub mod pacing;
 mod stream;
 
 #[derive(Clone, Copy)]

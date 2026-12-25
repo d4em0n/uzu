@@ -1,0 +1,71 @@
+name: Cool mode macOS build
+on:
+  push:
+    branches: [cool-mode]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cool-mode-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Native Apple Silicon, macOS 27 and the Xcode 27 SDK. No paid larger runner.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RAYON_NUM_THREADS: '2'
+      MACOSX_DEPLOYMENT_TARGET: '27.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-apple-darwin
+      - name: Toolchain and pacing unit tests
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          rustc +nightly --version
+          printf '#[path = "%s"]\nmod pacing;\n' "$GITHUB_WORKSPACE/crates/uzu-engine/src/engine/language_model/stream/pacing.rs" > "$RUNNER_TEMP/pacing-test-main.rs"
+          rustc +nightly --edition=2024 --test "$RUNNER_TEMP/pacing-test-main.rs" -o "$RUNNER_TEMP/pacing-tests"
+          "$RUNNER_TEMP/pacing-tests"
+          xcrun -sdk macosx -find metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx -find metal
+      - name: Build release CLI and Metal kernels
+        run: cargo +nightly build --locked --release --target aarch64-apple-darwin -p cli
+      - name: Verify binary and server CLI
+        run: |
+          set -euo pipefail
+          bin=target/aarch64-apple-darwin/release/cli
+          file "$bin" | grep 'arm64'
+          "$bin" --version
+          "$bin" server --help | tee "$RUNNER_TEMP/server-help.txt"
+          grep -q -- '--max-decode-tps' "$RUNNER_TEMP/server-help.txt"
+          grep -q -- '--max-gpu-duty-cycle' "$RUNNER_TEMP/server-help.txt"
+          if "$bin" server --model not-a-real-model --max-decode-tps 0; then exit 1; fi
+          if "$bin" server --model not-a-real-model --max-gpu-duty-cycle 101; then exit 1; fi
+          # No Apple developer certificate required. This is ad-hoc signing, not notarization.
+          mkdir -p dist
+          cp "$bin" dist/mirai-cool
+          codesign --force --sign - dist/mirai-cool
+          codesign --verify --strict dist/mirai-cool
+          otool -L dist/mirai-cool
+          cp README-cool.md dist/
+          cp LICENSE dist/
+          tar -czf mirai-cool-darwin-arm64.tar.gz -C dist mirai-cool README-cool.md LICENSE
+          shasum -a 256 mirai-cool-darwin-arm64.tar.gz > mirai-cool-darwin-arm64.tar.gz.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirai-cool-darwin-arm64
+          path: |
+            mirai-cool-darwin-arm64.tar.gz
+            mirai-cool-darwin-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 90

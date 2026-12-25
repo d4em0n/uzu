@@ -54,6 +54,13 @@ enum Commands {
         /// Collect energy readings during requests on macOS and iOS.
         #[arg(long)]
         measure_energy: bool,
+        /// Upper bound on accepted decode tokens per second (default: unlimited).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        max_decode_tps: Option<u32>,
+        /// Target active inference duty cycle, in percent (default: 100).
+        /// Applies to prompt prefill too; this is not a hardware power limit.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        max_gpu_duty_cycle: Option<u32>,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -91,7 +98,14 @@ async fn run(cli: Cli) -> Result<()> {
             no_prefix_cache,
             verbose_file_log,
             measure_energy,
+            max_decode_tps,
+            max_gpu_duty_cycle,
         }) => {
+            uzu_engine::engine::language_model::stream::pacing::configure_server_pacing(
+                max_decode_tps,
+                max_gpu_duty_cycle,
+            )
+            .map_err(anyhow::Error::msg)?;
             server::run_server(
                 model,
                 host,

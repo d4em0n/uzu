@@ -3,6 +3,7 @@ use std::{
     mem,
     range::Range,
     sync::Arc,
+    time::Instant,
 };
 
 use futures::executor::block_on;
@@ -28,7 +29,7 @@ use crate::{
         LanguageModel,
         grammar::Grammar,
         state::LanguageModelState,
-        stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
+        stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions, pacing::Pacing},
     },
     speculators::dflash_tfm::TreeDraft,
     trie,
@@ -52,6 +53,7 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    pacing: Pacing,
 }
 
 enum GenerationJob<B: Backend> {
@@ -311,6 +313,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            pacing: Pacing::server(),
         })
     }
 
@@ -338,6 +341,25 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         Ok(resolved)
+    }
+
+    fn pace_prefill(
+        &self,
+        started: &mut Option<Instant>,
+        pendings: &mut Vec<B::Pending>,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        if let Some(start) = *started {
+            for pending in pendings.drain(..) {
+                block_on(wait(pending, self.options.timestamps.as_ref()))
+                    .map_err(LanguageModelStreamError::Backend)?;
+            }
+            let delay = self.pacing.delay(start.elapsed(), None);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            *started = Some(Instant::now());
+        }
+        Ok(())
     }
 
     pub fn prefill(
@@ -403,6 +425,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .prepare(new_context_length, max_batch_length as u32)
             .map_err(LanguageModelStreamError::Backend)?;
 
+        let mut chunk_started = self.pacing.prefill_start();
         let mut command_buffer = self.start_recording("prefill")?;
         let mut pendings = Vec::with_capacity(number_of_batches);
 
@@ -439,6 +462,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         &mut pendings,
                     )?;
                     pendings.push(command_buffer.end_encoding().submit());
+                    self.pace_prefill(&mut chunk_started, &mut pendings)?;
                     command_buffer = self.start_recording("prefill")?;
                 },
                 LanguageModelInput::Image {
@@ -471,6 +495,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut pendings,
             )?;
             pendings.push(command_buffer.end_encoding().submit());
+            self.pace_prefill(&mut chunk_started, &mut pendings)?;
             command_buffer = self.start_recording("prefill")?;
             final_chunk = last;
         }
@@ -556,6 +581,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         self.metrics.num_tokens_proposed += 1;
 
         pendings.push(command_buffer.end_encoding().submit());
+        self.pace_prefill(&mut chunk_started, &mut pendings)?;
 
         Ok(GenerationJob::Pending {
             output_norm,
@@ -1218,7 +1244,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 self.submitter.model_state.transformer_state.context_length() >= max_context_length
             });
 
-            if job.batch_dim().full_accept() && !context_full {
+            if job.batch_dim().full_accept() && !context_full && !self.submitter.pacing.active() {
                 let (last_job, new_job) = self.submitter.get_and_queue_pass(job, None).await?;
                 self.job = Some(new_job);
                 self.emitting = Some((last_job, 0));
@@ -1227,6 +1253,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 self.emitting = Some((resolved, 0))
             }
         } else if let Some((mut queued, emitted_len)) = self.emitting.take() {
+            let started = self.submitter.pacing.decode_start();
             let target_accept_len = (!queued.batch_dim.full_accept()).then_some(emitted_len);
             let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
                 self.submitter.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32
@@ -1254,6 +1281,17 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             if let Some((last_resolved, new_job)) = queued_pass {
                 let resolved_new = self.submitter.resolve_take(new_job).await?;
                 drop(last_resolved);
+                if let Some(start) = started {
+                    let delay = self.submitter.pacing.delay(start.elapsed(), Some(resolved_new.output_tokens.len()));
+                    // All submitted work for this pass has completed. Don't
+                    // block the async server worker during the idle interval.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !delay.is_zero() {
+                        blocking::unblock(move || std::thread::sleep(delay)).await;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = delay;
+                }
                 self.emitting = Some((resolved_new, 0))
             } else {
                 assert!(self.emit_token().is_none());
